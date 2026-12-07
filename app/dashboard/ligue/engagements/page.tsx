@@ -37,7 +37,8 @@ export default async function EngagementsAdminPage({
   ]);
   const seasons = seasonsOf(all, (e) => e.season);
   const fallback = activeSeason && seasons.includes(activeSeason) ? activeSeason : ALL_SEASONS;
-  const season = sp.season && seasons.includes(sp.season) ? sp.season : fallback;
+  const season =
+    sp.season && (sp.season === ALL_SEASONS || seasons.includes(sp.season)) ? sp.season : fallback;
   const engagements = season === ALL_SEASONS ? all : all.filter((e) => e.season === season);
   const { sidebarProps } = ctx;
 

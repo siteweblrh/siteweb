@@ -1,67 +1,70 @@
 import React from 'react';
-import Link from 'next/link';
-import { sideName } from '@/lib/utils/match-side';
-import { prisma } from "@/lib/prisma";
-import { LRH, display, mono, body, Card, ClubCrest } from '@/components/lrh/tokens';
+import { prisma } from '@/lib/prisma';
+import { LRH, body, mono } from '@/components/lrh/tokens';
 import { HomeDashboardDesktop } from '@/components/lrh/DashboardDesktop';
-import { ResponsiveTableScroll } from '@/components/dashboard/ResponsiveTable';
 import { getDashboardContext } from '@/lib/dashboard/context';
 import { getTopScorersForCompetition } from '@/lib/queries/scorers';
-import { getBracket } from '@/lib/queries/competition';
-import { formatReunionDate } from '@/lib/utils/datetime-reunion';
+import { getBracket, isYouthCategory } from '@/lib/queries/competition';
 import { getActiveSeasonLabel } from '@/lib/queries/season';
 import { SeasonFilterNav } from '@/components/lrh/dashboard/SeasonFilterNav';
-import { ALL_SEASONS, seasonsOf } from '@/lib/utils/season-filter';
+import { selectStandingsView } from '@/lib/utils/standings-view';
+import { CompetitionPicker } from '@/components/lrh/dashboard/standings/CompetitionPicker';
+import { CompetitionHeading } from '@/components/lrh/dashboard/standings/CompetitionHeading';
+import { StandingsTable } from '@/components/lrh/dashboard/standings/StandingsTable';
+import { FinalsPanel } from '@/components/lrh/dashboard/standings/FinalsPanel';
+import { ScorersPanel } from '@/components/lrh/dashboard/standings/ScorersPanel';
+import { UnscoredAlert } from '@/components/lrh/dashboard/standings/UnscoredAlert';
+import { Panel, PanelEmpty } from '@/components/lrh/dashboard/standings/Panel';
 
-const PHASE_LABEL: Record<string, string> = {
-  R32: '32e de finale',
-  R16: '16e de finale',
-  QUARTER: 'Quart de finale',
-  SEMI: 'Demi-finale',
-  THIRD_PLACE: 'Match 3e place',
-  FINAL: 'Finale',
-};
+export const metadata = { title: 'Classements' };
 
+/**
+ * Classements du dashboard — UNE compétition à la fois (refonte 2026-12-07).
+ *
+ * Avant : toutes les compétitions de la saison empilées, chacune avec son
+ * classement, sa phase finale et ses buteurs. Illisible, et ~45 requêtes par
+ * affichage (5 par compétition pour les buteurs + la phase finale).
+ *
+ * Coût (règle n°2) — portée : cet écran authentifié seulement. Fréquence :
+ * dynamique (`searchParams`), comme tout le dashboard. Requêtes : la liste
+ * légère des compétitions, puis classement + buteurs + phase finale de la
+ * SEULE compétition affichée — 6 à 8 requêtes, en deux allers-retours.
+ * Défaillance : une erreur Neon remonte à `error.tsx`, pas d'écran vide muet.
+ */
 export default async function StandingsDashboardPage({
   searchParams,
 }: {
-  searchParams: Promise<{ season?: string }>;
+  searchParams: Promise<{ season?: string; mode?: string; comp?: string }>;
 }) {
-  const { season: seasonParam } = await searchParams;
-  // 1. Load context + compétitions avec compteurs (pour filtrer celles
-  //    sans match joué).
+  const sp = await searchParams;
+
   const [ctx, competitions, activeSeason, unscoredButPlayed] = await Promise.all([
     getDashboardContext(),
     prisma.competition.findMany({
-      include: {
-        standings: {
-          include: {
-            club: { select: { id: true, slug: true, shortCode: true, name: true } },
-          },
-          orderBy: { rank: 'asc' },
-        },
-        _count: {
-          select: {
-            // Total des matchs FINISHED (toutes phases). Sert au filtre
-            // "compé pas commencée" — si 0, on masque la compé entière.
-            matches: { where: { status: 'FINISHED' } },
-          },
+      // Seules les compétitions avec au moins un match terminé : un classement
+      // à zéro partout ne vaut pas un onglet.
+      where: { matches: { some: { status: 'FINISHED' } } },
+      select: {
+        id: true,
+        name: true,
+        season: true,
+        mode: true,
+        category: true,
+        format: true,
+        _count: { select: { matches: { where: { status: 'FINISHED' } } } },
+        matches: {
+          where: { status: 'FINISHED' },
+          orderBy: { kickoffAt: 'desc' },
+          take: 1,
+          select: { kickoffAt: true },
         },
       },
-      orderBy: { season: 'desc' },
     }),
     getActiveSeasonLabel(),
-    // Matchs dont les deux scores sont saisis mais dont le statut n'est pas
-    // FINISHED : ils sont invisibles pour recomputeStandings() et font qu'un
-    // classement « oublie » un match sans qu'aucune erreur ne soit levée.
-    // Une requête de plus sur un écran déjà dynamique et authentifié, en
-    // parallèle des autres — pas de coût de réveil Neon supplémentaire.
+    // Matchs avec score mais sans statut FINISHED : invisibles pour
+    // recomputeStandings(), sans erreur. Cf. feedback_score_sans_statut_finished.
     prisma.match.findMany({
-      where: {
-        status: { not: 'FINISHED' },
-        homeScore: { not: null },
-        awayScore: { not: null },
-      },
+      where: { status: { not: 'FINISHED' }, homeScore: { not: null }, awayScore: { not: null } },
       select: {
         id: true,
         status: true,
@@ -79,340 +82,111 @@ export default async function StandingsDashboardPage({
   ]);
   const { club, isAdmin, sidebarProps } = ctx;
 
-  // 2. On masque les compés qui n'ont aucun match FINISHED. Un standings
-  //    avec played=0 partout ne vaut pas la place qu'il prend à l'écran.
-  const played = competitions.filter((c) => c._count.matches > 0);
+  const view = selectStandingsView({
+    competitions: competitions.map((c) => ({
+      ...c,
+      isYouth: isYouthCategory(c.category),
+      lastPlayedAt: c.matches[0]?.kickoffAt ?? null,
+    })),
+    activeSeason,
+    seasonParam: sp.season,
+    modeParam: sp.mode,
+    compParam: sp.comp,
+  });
+  const selected = view.selected;
 
-  // Filtre de saison. Défaut : la saison EN_COURS si elle a des classements,
-  // sinon toutes — un écran de classements vide au chargement n'aiderait
-  // personne (même raisonnement que sur /classements côté public).
-  const seasons = seasonsOf(played, (c) => c.season);
-  const fallback = activeSeason && seasons.includes(activeSeason) ? activeSeason : ALL_SEASONS;
-  const season = seasonParam && seasons.includes(seasonParam) ? seasonParam : fallback;
-  const liveCompetitions = season === ALL_SEASONS ? played : played.filter((c) => c.season === season);
-
-  // 3. Pour chaque compé restante : buteurs + phase finale en parallèle.
-  const enriched = await Promise.all(
-    liveCompetitions.map(async (comp) => {
-      const [scorers, bracket] = await Promise.all([
-        getTopScorersForCompetition(comp.id, 10),
-        comp.format !== 'CHAMPIONSHIP' ? getBracket(comp.id) : Promise.resolve([]),
-      ]);
-      return { ...comp, scorers, bracket };
-    }),
-  );
+  const [standings, scorers, bracket] = selected
+    ? await Promise.all([
+        selected.format === 'CUP'
+          ? Promise.resolve([])
+          : prisma.standing.findMany({
+              where: { competitionId: selected.id },
+              orderBy: { rank: 'asc' },
+              select: {
+                id: true,
+                clubId: true,
+                rank: true,
+                played: true,
+                wins: true,
+                draws: true,
+                losses: true,
+                goalsFor: true,
+                goalsAgainst: true,
+                points: true,
+                club: { select: { shortCode: true, name: true } },
+              },
+            }),
+        getTopScorersForCompetition(selected.id, 10),
+        selected.format === 'CHAMPIONSHIP' ? Promise.resolve([]) : getBracket(selected.id),
+      ])
+    : [[], [], []];
 
   return (
     <div style={{ display: 'flex', height: '100vh', background: LRH.paper }}>
       <HomeDashboardDesktop {...sidebarProps} activeTab="standings">
-        <div style={{ padding: 'clamp(16px, 3vw, 32px)' }}>
-          <div style={{ marginBottom: 'clamp(20px, 3vw, 28px)' }}>
-            <div style={{ ...mono, fontSize: 11, color: LRH.red, letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: 8 }}>
-              Compétition
-            </div>
-            <h2 style={{ ...display, fontWeight: 700, fontSize: 'clamp(22px, 4vw, 32px)', color: LRH.navy, margin: 0 }}>Classements officiels.</h2>
-            <p style={{ ...body, fontSize: 13, color: LRH.mute, margin: '8px 0 0', maxWidth: 720 }}>
-              Compétitions en cours ou terminées uniquement. Les compétitions créées mais qui n'ont pas encore commencé n'apparaissent pas tant qu'aucun match n'est joué.
+        <div style={{ padding: 'clamp(16px, 3vw, 32px)', display: 'flex', flexDirection: 'column', gap: 'clamp(18px, 2.5vw, 28px)', maxWidth: 1280 }}>
+          {isAdmin && <UnscoredAlert matches={unscoredButPlayed} />}
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-end', justifyContent: 'space-between', gap: 16 }}>
+            <p style={{ ...mono, margin: 0, fontSize: 11, color: LRH.red, letterSpacing: '0.18em', textTransform: 'uppercase', fontWeight: 700 }}>
+              Compétitions avec au moins un match joué
             </p>
+            <SeasonFilterNav seasons={view.seasons} value={view.season} />
           </div>
 
-          <div style={{ marginBottom: 'clamp(16px, 2.5vw, 24px)' }}>
-            <SeasonFilterNav seasons={seasons} value={season} />
-          </div>
+          {selected ? (
+            <>
+              <CompetitionPicker
+                season={view.season}
+                modes={view.modes}
+                mode={view.mode}
+                competitions={view.inMode}
+                selectedId={selected.id}
+              />
 
-          {/* Réservé aux admins : la requête n'est pas scopée à un club, la
-              montrer à un manager exposerait les matchs des autres. */}
-          {isAdmin && unscoredButPlayed.length > 0 && (
-            <div
-              role="alert"
-              style={{
-                marginBottom: 'clamp(16px, 2.5vw, 24px)',
-                background: '#fff',
-                border: '1px solid ' + LRH.gold,
-                borderLeft: '4px solid ' + LRH.gold,
-                padding: '14px 16px',
-              }}
-            >
-              <div style={{ ...mono, fontSize: 10.5, fontWeight: 800, color: LRH.red, letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: 6 }}>
-                Hors classement
-              </div>
-              <p style={{ ...body, fontSize: 13, color: LRH.ink, margin: '0 0 10px' }}>
-                {unscoredButPlayed.length === 1
-                  ? "Un match a un score saisi mais n'est pas marqué « Terminé » : il ne compte pas au classement."
-                  : `${unscoredButPlayed.length} matchs ont un score saisi mais ne sont pas marqués « Terminé » : ils ne comptent pas au classement.`}
-              </p>
-              <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {unscoredButPlayed.map((m) => (
-                  <li key={m.id}>
-                    <Link
-                      href={`/dashboard/matches/${m.id}`}
-                      style={{
-                        ...body,
-                        fontSize: 12.5,
-                        color: LRH.navy,
-                        textDecoration: 'underline',
-                        display: 'inline-block',
-                        padding: '6px 0',
-                        minHeight: 24,
-                      }}
-                    >
-                      {sideName({ club: m.homeClub, label: m.homeLabel })} {m.homeScore}–{m.awayScore}{' '}
-                      {sideName({ club: m.awayClub, label: m.awayLabel })}
-                      <span style={{ ...mono, fontSize: 10.5, color: LRH.mute, letterSpacing: '0.08em', marginLeft: 8 }}>
-                        {m.competition.name} · {m.competition.season} · {m.status}
-                      </span>
-                    </Link>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+              <div style={{ borderTop: '1px dashed ' + LRH.hairStrong }} />
 
-          {enriched.length === 0 ? (
-            <div style={{
-              padding: 48, textAlign: 'center',
-              border: '2px dashed ' + LRH.hairStrong,
-              background: '#fff',
-            }}>
-              <div style={{ ...display, fontSize: 18, color: LRH.navy, marginBottom: 8 }}>
-                Aucune compétition en cours
+              <CompetitionHeading
+                name={selected.name}
+                season={selected.season}
+                mode={selected.mode}
+                format={selected.format}
+                category={selected.category}
+                finishedCount={selected._count.matches}
+              />
+
+              {selected.format !== 'CUP' && (
+                <Panel kicker="Classement" meta={`${standings.length} équipes`} titleId="panel-classement">
+                  {standings.length > 0 ? (
+                    <StandingsTable rows={standings} caption={`Classement — ${selected.name}`} userClubId={club?.id} />
+                  ) : (
+                    <PanelEmpty>Classement pas encore calculé pour cette compétition.</PanelEmpty>
+                  )}
+                </Panel>
+              )}
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 360px), 1fr))',
+                  gap: 'clamp(16px, 2vw, 24px)',
+                  alignItems: 'start',
+                }}
+              >
+                {selected.format !== 'CHAMPIONSHIP' && <FinalsPanel matches={bracket} userClubId={club?.id} />}
+                <ScorersPanel scorers={scorers} userClubId={club?.id} />
               </div>
-              <div style={{ ...body, fontSize: 13, color: LRH.mute }}>
-                Les classements apparaîtront ici dès qu'un match aura été joué.
-              </div>
-            </div>
+            </>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 'clamp(28px, 4vw, 48px)' }}>
-              {enriched.map((comp) => (
-                <div key={comp.id}>
-                  <h3 style={{ ...display, fontWeight: 700, fontSize: 'clamp(16px, 2.5vw, 20px)', color: LRH.navy, marginBottom: 14 }}>
-                    {comp.name} — {comp.season}
-                  </h3>
-
-                  {/* Tableau classement (REGULAR uniquement, comme aujourd'hui).
-                      Masqué pour les CUP — pas de notion de classement par points. */}
-                  {comp.format !== 'CUP' && comp.standings.length > 0 && (
-                    <Card style={{ padding: 0, overflow: 'hidden', marginBottom: 16 }}>
-                      <ResponsiveTableScroll>
-                        <table style={{ width: '100%', minWidth: 720, borderCollapse: 'collapse', ...body, fontSize: 13 }}>
-                          <thead>
-                            <tr style={{ background: LRH.paperWarm, borderBottom: '1px solid ' + LRH.hair }}>
-                              <th style={{ padding: '12px 16px', textAlign: 'left', width: 40 }}>Pos</th>
-                              <th style={{ padding: '12px 16px', textAlign: 'left' }}>Club</th>
-                              <th style={{ padding: '12px 12px', textAlign: 'center' }}>J</th>
-                              <th style={{ padding: '12px 12px', textAlign: 'center' }}>V</th>
-                              <th style={{ padding: '12px 12px', textAlign: 'center' }}>N</th>
-                              <th style={{ padding: '12px 12px', textAlign: 'center' }}>D</th>
-                              <th style={{ padding: '12px 12px', textAlign: 'center' }}>BP</th>
-                              <th style={{ padding: '12px 12px', textAlign: 'center' }}>BC</th>
-                              <th style={{ padding: '12px 12px', textAlign: 'center' }}>Diff</th>
-                              <th style={{ padding: '12px 16px', textAlign: 'center', fontWeight: 800 }}>Pts</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {comp.standings.map((s) => (
-                              <tr key={s.id} style={{ borderBottom: '1px solid ' + LRH.hair, background: s.clubId === club?.id ? 'rgba(243,188,28,0.05)' : 'transparent' }}>
-                                <td style={{ padding: '12px 16px', fontWeight: 800 }}>{s.rank}</td>
-                                <td style={{ padding: '12px 16px', whiteSpace: 'nowrap' }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                                    <ClubCrest id={s.club.shortCode ?? undefined} size={24} />
-                                    <span style={{ fontWeight: 600 }}>{s.club.name}</span>
-                                  </div>
-                                </td>
-                                <td style={{ padding: '12px 12px', textAlign: 'center' }}>{s.played}</td>
-                                <td style={{ padding: '12px 12px', textAlign: 'center' }}>{s.wins}</td>
-                                <td style={{ padding: '12px 12px', textAlign: 'center' }}>{s.draws}</td>
-                                <td style={{ padding: '12px 12px', textAlign: 'center' }}>{s.losses}</td>
-                                <td style={{ padding: '12px 12px', textAlign: 'center' }}>{s.goalsFor}</td>
-                                <td style={{ padding: '12px 12px', textAlign: 'center' }}>{s.goalsAgainst}</td>
-                                <td style={{ padding: '12px 12px', textAlign: 'center' }}>{s.goalsFor - s.goalsAgainst}</td>
-                                <td style={{ padding: '12px 16px', textAlign: 'center', fontWeight: 800 }}>{s.points}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </ResponsiveTableScroll>
-                    </Card>
-                  )}
-
-                  {/* Panneau Phase finale — visible si CHAMPIONSHIP_PLAYOFFS ou CUP
-                      avec au moins un match bracket. */}
-                  {comp.bracket.length > 0 && (
-                    <FinalsPanel matches={comp.bracket} userClubId={club?.id} />
-                  )}
-
-                  {/* Meilleurs buteurs (top 10). Source = MemberCompetitionStats. */}
-                  {comp.scorers.length > 0 && (
-                    <ScorersPanel scorers={comp.scorers} userClubId={club?.id} />
-                  )}
-                </div>
-              ))}
+            <div style={{ padding: 48, textAlign: 'center', border: '2px dashed ' + LRH.hairStrong, background: '#fff', borderRadius: 4 }}>
+              <p style={{ ...body, margin: 0, fontSize: 15, fontWeight: 700, color: LRH.navy }}>Aucune compétition commencée</p>
+              <p style={{ ...body, margin: '6px 0 0', fontSize: 13, color: LRH.mute }}>
+                Les classements apparaîtront ici dès qu&apos;un match aura été joué.
+              </p>
             </div>
           )}
         </div>
       </HomeDashboardDesktop>
     </div>
-  );
-}
-
-type BracketMatch = Awaited<ReturnType<typeof getBracket>>[number];
-type TopScorer = Awaited<ReturnType<typeof getTopScorersForCompetition>>[number];
-
-function FinalsPanel({ matches, userClubId }: { matches: BracketMatch[]; userClubId?: string }) {
-  // Groupe par phase pour ordre d'affichage cohérent (quarts → demis → 3e place → finale).
-  const PHASE_ORDER: BracketMatch['phase'][] = ['R32', 'R16', 'QUARTER', 'SEMI', 'THIRD_PLACE', 'FINAL'];
-  const grouped = PHASE_ORDER
-    .map((p) => ({ phase: p, items: matches.filter((m) => m.phase === p) }))
-    .filter((g) => g.items.length > 0);
-
-  return (
-    <Card style={{ padding: 0, overflow: 'hidden', marginBottom: 16 }}>
-      <div style={{
-        padding: '12px 16px',
-        background: LRH.navy,
-        color: '#fff',
-        display: 'flex', alignItems: 'center', gap: 10,
-      }}>
-        <span style={{ width: 6, height: 6, background: LRH.gold }} />
-        <span style={{ ...mono, fontSize: 11, fontWeight: 700, color: LRH.gold, letterSpacing: '0.18em', textTransform: 'uppercase' }}>
-          Phase finale
-        </span>
-      </div>
-      <div style={{ padding: '8px 0' }}>
-        {grouped.map((g) => (
-          <div key={g.phase}>
-            <div style={{
-              padding: '10px 16px 6px',
-              ...mono, fontSize: 10, fontWeight: 700,
-              color: LRH.mute, letterSpacing: '0.14em',
-              textTransform: 'uppercase',
-            }}>
-              {PHASE_LABEL[g.phase] ?? g.phase}
-            </div>
-            {g.items.map((m) => {
-              const isInvolved = userClubId && (m.homeClub?.id === userClubId || m.awayClub?.id === userClubId);
-              const isFinished = m.status === 'FINISHED' && m.homeScore != null && m.awayScore != null;
-              return (
-                <div
-                  key={m.id}
-                  style={{
-                    padding: '10px 16px',
-                    borderTop: '1px solid ' + LRH.hair,
-                    background: isInvolved ? 'rgba(243,188,28,0.05)' : 'transparent',
-                    display: 'grid',
-                    gridTemplateColumns: '1fr auto 1fr',
-                    alignItems: 'center',
-                    gap: 12,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, justifyContent: 'flex-end', minWidth: 0 }}>
-                    <span style={{ ...body, fontWeight: 600, color: LRH.ink, textAlign: 'right' }}>
-                      {sideName({ club: m.homeClub, label: m.homeLabel })}
-                    </span>
-                    <ClubCrest id={m.homeClub?.shortCode ?? undefined} size={22} />
-                  </div>
-                  <div style={{
-                    ...display, fontSize: 16, fontWeight: 800, color: LRH.navy,
-                    textAlign: 'center', minWidth: 88,
-                  }}>
-                    {isFinished ? (
-                      <span>
-                        <span style={{
-                          color: (m.homeScore! > m.awayScore!) ? LRH.navy
-                            : (m.homeScore! < m.awayScore!) ? LRH.mute : LRH.ink,
-                        }}>{m.homeScore}</span>
-                        <span style={{ margin: '0 6px', color: LRH.mute }}>—</span>
-                        <span style={{
-                          color: (m.awayScore! > m.homeScore!) ? LRH.navy
-                            : (m.awayScore! < m.homeScore!) ? LRH.mute : LRH.ink,
-                        }}>{m.awayScore}</span>
-                      </span>
-                    ) : (
-                      <span style={{ ...mono, fontSize: 11, color: LRH.mute, fontWeight: 700, letterSpacing: '0.1em' }}>
-                        {formatReunionDate(new Date(m.kickoffAt as unknown as string))}
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                    <ClubCrest id={m.awayClub?.shortCode ?? undefined} size={22} />
-                    <span style={{ ...body, fontWeight: 600, color: LRH.ink }}>
-                      {sideName({ club: m.awayClub, label: m.awayLabel })}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        ))}
-      </div>
-    </Card>
-  );
-}
-
-function ScorersPanel({ scorers, userClubId }: { scorers: TopScorer[]; userClubId?: string }) {
-  return (
-    <Card style={{ padding: 0, overflow: 'hidden' }}>
-      <div style={{
-        padding: '12px 16px',
-        background: LRH.paperWarm,
-        borderBottom: '1px solid ' + LRH.hair,
-        display: 'flex', alignItems: 'center', gap: 10,
-      }}>
-        <span style={{ width: 6, height: 6, background: LRH.gold }} />
-        <span style={{ ...mono, fontSize: 11, fontWeight: 700, color: LRH.navy, letterSpacing: '0.18em', textTransform: 'uppercase' }}>
-          Meilleurs buteurs
-        </span>
-      </div>
-      <ResponsiveTableScroll>
-        <table style={{ width: '100%', minWidth: 480, borderCollapse: 'collapse', ...body, fontSize: 13 }}>
-          <thead>
-            <tr style={{ borderBottom: '1px solid ' + LRH.hair }}>
-              <th style={{ padding: '10px 16px', textAlign: 'left', width: 40 }}>#</th>
-              <th style={{ padding: '10px 16px', textAlign: 'left' }}>Joueur</th>
-              <th style={{ padding: '10px 16px', textAlign: 'left' }}>Club</th>
-              <th style={{ padding: '10px 12px', textAlign: 'center' }}>Matchs</th>
-              <th style={{ padding: '10px 16px', textAlign: 'center', fontWeight: 800 }}>Buts</th>
-            </tr>
-          </thead>
-          <tbody>
-            {scorers.map((s, i) => {
-              const isInvolved = userClubId && s.club?.id === userClubId;
-              return (
-                <tr key={s.id} style={{
-                  borderBottom: '1px solid ' + LRH.hair,
-                  background: isInvolved ? 'rgba(243,188,28,0.05)' : 'transparent',
-                }}>
-                  <td style={{ padding: '10px 16px', fontWeight: 800, color: LRH.navy }}>{i + 1}</td>
-                  <td style={{ padding: '10px 16px', whiteSpace: 'nowrap' }}>
-                    <span style={{ fontWeight: 600 }}>
-                      {s.firstName} {s.lastName}
-                    </span>
-                    {s.jerseyNumber != null && (
-                      <span style={{ ...mono, fontSize: 10, color: LRH.mute, marginLeft: 6 }}>
-                        #{s.jerseyNumber}
-                      </span>
-                    )}
-                  </td>
-                  <td style={{ padding: '10px 16px', whiteSpace: 'nowrap' }}>
-                    {s.club ? (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <ClubCrest id={s.club.shortCode ?? undefined} size={18} />
-                        <span style={{ color: LRH.ink2 }}>{s.club.name}</span>
-                      </div>
-                    ) : (
-                      <span style={{ color: LRH.mute }}>—</span>
-                    )}
-                  </td>
-                  <td style={{ padding: '10px 12px', textAlign: 'center', color: LRH.mute }}>{s.matchesPlayed}</td>
-                  <td style={{ padding: '10px 16px', textAlign: 'center', fontWeight: 800, color: LRH.red }}>
-                    {s.goalsScored}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </ResponsiveTableScroll>
-    </Card>
   );
 }
