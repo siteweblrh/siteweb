@@ -3,8 +3,12 @@
 import React, { useId } from 'react';
 import { LRH, mono, body } from '@/components/lrh/tokens';
 
-/** Valeur du filtre quand aucune saison n'est retenue. */
-export const ALL_SEASONS = '__all__';
+import { ALL_SEASONS } from '@/lib/utils/season-filter';
+
+// Réexportés pour les écrans clients. Un Server Component doit importer
+// depuis '@/lib/utils/season-filter' : appelés à travers ce module
+// 'use client', ces helpers lèvent une erreur côté serveur.
+export { ALL_SEASONS, seasonsOf } from '@/lib/utils/season-filter';
 
 /**
  * Filtre de saison des écrans d'administration.
@@ -74,18 +78,4 @@ export function SeasonFilter({
       </select>
     </div>
   );
-}
-
-/**
- * Saisons distinctes présentes dans une liste, de la plus récente à la plus
- * ancienne. Déduites des données affichées, jamais d'une liste figée : un
- * écran ne doit proposer que ce qu'il peut réellement montrer.
- */
-export function seasonsOf<T>(items: T[], get: (item: T) => string | null | undefined): string[] {
-  const set = new Set<string>();
-  for (const it of items) {
-    const s = get(it);
-    if (s) set.add(s);
-  }
-  return [...set].sort().reverse();
 }

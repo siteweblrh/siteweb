@@ -11,7 +11,7 @@ import { getBracket } from '@/lib/queries/competition';
 import { formatReunionDate } from '@/lib/utils/datetime-reunion';
 import { getActiveSeasonLabel } from '@/lib/queries/season';
 import { SeasonFilterNav } from '@/components/lrh/dashboard/SeasonFilterNav';
-import { ALL_SEASONS, seasonsOf } from '@/components/lrh/dashboard/SeasonFilter';
+import { ALL_SEASONS, seasonsOf } from '@/lib/utils/season-filter';
 
 const PHASE_LABEL: Record<string, string> = {
   R32: '32e de finale',

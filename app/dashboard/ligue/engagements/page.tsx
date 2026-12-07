@@ -7,7 +7,7 @@ import type { EngagementStatus, EngagementPaymentStatus } from '@prisma/client';
 import { EngagementsAdminList } from './EngagementsAdminList';
 import { getActiveSeasonLabel } from '@/lib/queries/season';
 import { SeasonFilterNav } from '@/components/lrh/dashboard/SeasonFilterNav';
-import { ALL_SEASONS, seasonsOf } from '@/components/lrh/dashboard/SeasonFilter';
+import { ALL_SEASONS, seasonsOf } from '@/lib/utils/season-filter';
 
 export const metadata = { title: 'Engagements — LRH' };
 
