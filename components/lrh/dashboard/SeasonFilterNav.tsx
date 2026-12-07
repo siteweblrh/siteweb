@@ -2,7 +2,7 @@
 
 import React from 'react';
 import { useRouter, useSearchParams, usePathname } from 'next/navigation';
-import { SeasonFilter, ALL_SEASONS } from './SeasonFilter';
+import { SeasonFilter } from './SeasonFilter';
 
 /**
  * Îlot client autour de `SeasonFilter`, pour les écrans d'admin rendus côté
@@ -36,8 +36,10 @@ export function SeasonFilterNav({
 
   const onChange = (v: string) => {
     const params = new URLSearchParams(searchParams.toString());
-    if (v === ALL_SEASONS) params.delete('season');
-    else params.set('season', v);
+    // « Toutes les saisons » s'écrit explicitement dans l'URL : sans paramètre,
+    // les pages retombent sur la saison en cours, et l'option était donc
+    // inatteignable dès qu'une saison était en cours (corrigé le 2026-12-07).
+    params.set('season', v);
     const qs = params.toString();
     router.push(qs ? `${pathname}?${qs}` : pathname);
   };
